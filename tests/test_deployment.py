@@ -841,6 +841,12 @@ class TestGeneratedCodeSyntax:
             {"wheel_filenames": ["pkg.whl"]},
             {"pip_index_url": "https://pypi.example.com/simple/"},
             {"min_containers": 2, "max_containers": 10, "scaledown_window": 120},
+            {"min_containers": 2, "warm_schedule": {"start": "0 17 * * *", "end": "0 0 * * *", "timezone": "UTC"}},
+            {
+                "min_containers": 1,
+                "enable_batching": True,
+                "warm_schedule": {"start": "*/30 9-17 * * 1-5", "end": "0 18 * * 1-5", "timezone": "UTC"},
+            },
         ],
         ids=[
             "defaults",
@@ -852,6 +858,8 @@ class TestGeneratedCodeSyntax:
             "wheels",
             "pip_index",
             "scaling",
+            "warm_schedule",
+            "warm_schedule_batching",
         ],
     )
     def test_generated_code_is_valid_python(self, config_overrides):
@@ -1051,6 +1059,93 @@ class TestCodegenConfigMapping:
         assert codegen_config.proxy_auth is True
         assert codegen_config.model_requirements == model_requirements
         assert codegen_config.wheel_filenames == wheel_filenames
+        assert codegen_config.warm_schedule is None
+
+    def test_warm_schedule_is_passed_through(self):
+        schedule = {"start": "0 17 * * *", "end": "0 0 * * *", "timezone": "UTC"}
+        codegen_config = _build_modal_app_codegen_config(
+            app_name="mapping-app",
+            config={"min_containers": 1, "warm_schedule": schedule},
+            model_requirements=None,
+            wheel_filenames=None,
+        )
+        assert codegen_config.warm_schedule == schedule
+
+
+class TestWarmScheduleConfig:
+    SCHEDULE: ClassVar[dict[str, str]] = {
+        "start": "0 17 * * *",
+        "end": "0 0 * * *",
+        "timezone": "America/Sao_Paulo",
+    }
+    ALWAYS_WARM: ClassVar[dict[str, str]] = {"start": "* * * * *", "end": "0 0 1 1 *", "timezone": "UTC"}
+    NEVER_WARM: ClassVar[dict[str, str]] = {"start": "0 0 1 1 *", "end": "* * * * *", "timezone": "UTC"}
+
+    def _apply(self, custom):
+        client = ModalDeploymentClient("modal")
+        return client._apply_custom_config(client._default_deployment_config(), custom)
+
+    def test_default_is_none(self):
+        assert ModalDeploymentClient("modal")._default_deployment_config()["warm_schedule"] is None
+
+    def test_dict_is_validated_and_normalized(self):
+        config = self._apply({"min_containers": 2, "warm_schedule": {"start": "0 17 * * *", "end": "0 0 * * *"}})
+        assert config["warm_schedule"] == {"start": "0 17 * * *", "end": "0 0 * * *", "timezone": "UTC"}
+
+    def test_cli_json_string_is_parsed(self):
+        config = self._apply(
+            {
+                "min_containers": "2",
+                "warm_schedule": '{"start": "0 17 * * *", "end": "0 0 * * *", "timezone": "America/Sao_Paulo"}',
+            }
+        )
+        assert config["warm_schedule"] == self.SCHEDULE
+        assert config["min_containers"] == 2
+
+    def test_invalid_json_raises(self):
+        with pytest.raises(MlflowException, match="Config 'warm_schedule' must be valid JSON"):
+            self._apply({"min_containers": 1, "warm_schedule": "{start: 0 17 * * *}"})
+
+    @pytest.mark.parametrize(
+        ("custom", "message"),
+        [
+            ({"warm_schedule": SCHEDULE}, "'min_containers' must be at least 1"),
+            ({"min_containers": 1, "warm_schedule": {"start": "@daily", "end": "0 0 * * *"}}, "must have 5 fields"),
+            ({"min_containers": 1, "warm_schedule": '"0 17 * * *"'}, "must be a dict"),
+        ],
+    )
+    def test_invalid_schedule_raises_before_deploy(self, custom, message):
+        with pytest.raises(MlflowException, match=f"Invalid warm_schedule: .*{message}"):
+            self._apply(custom)
+
+    @pytest.mark.parametrize(("enable_batching", "cls_name"), [(False, "MLflowModel"), (True, "BatchedMLflowModel")])
+    def test_reapplies_min_containers_inside_window(self, enable_batching, cls_name):
+        modal = MagicMock()
+        client = ModalDeploymentClient("modal:/staging")
+        config = {"min_containers": 3, "enable_batching": enable_batching, "warm_schedule": self.ALWAYS_WARM}
+
+        client._apply_warm_window(modal, "my-model", config)
+
+        modal.Cls.from_name.assert_called_once_with("my-model", cls_name, environment_name="staging")
+        modal.Cls.from_name.return_value.return_value.update_autoscaler.assert_called_once_with(min_containers=3)
+
+    @pytest.mark.parametrize("warm_schedule", [None, NEVER_WARM])
+    def test_skips_outside_window(self, warm_schedule):
+        modal = MagicMock()
+        ModalDeploymentClient("modal")._apply_warm_window(
+            modal, "my-model", {"min_containers": 3, "warm_schedule": warm_schedule}
+        )
+        modal.Cls.from_name.assert_not_called()
+
+    def test_failure_only_logs_warning(self, caplog):
+        modal = MagicMock()
+        modal.Cls.from_name.return_value.return_value.update_autoscaler.side_effect = RuntimeError("not found")
+        config = {"min_containers": 1, "warm_schedule": self.ALWAYS_WARM}
+
+        with caplog.at_level("WARNING", logger="mlflow_modal.deployment"):
+            ModalDeploymentClient("modal")._apply_warm_window(modal, "my-model", config)
+
+        assert "could not be applied for the current warm window: not found" in caplog.text
 
 
 class TestSecurityValidation:
