@@ -30,6 +30,19 @@ from .codegen import ModalAppCodeConfig, generate_modal_app_code
 
 _logger = logging.getLogger(__name__)
 
+
+def _run_modal_cli(command: list[str], *, cwd: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Use UTF-8 on both sides of captured Modal CLI streams."""
+    return subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        cwd=cwd,
+    )
+
+
 # Default configuration values
 _DEFAULT_GPU = None
 _DEFAULT_MEMORY = 512  # MB
@@ -335,10 +348,8 @@ class ModalDeploymentClient(BaseDeploymentClient):
 
     def _get_modal_workspace(self) -> str | None:
         """Get the current Modal workspace/username."""
-        result = subprocess.run(
+        result = _run_modal_cli(
             [sys.executable, "-m", "modal", "profile", "current"],
-            capture_output=True,
-            text=True,
         )
         if result.returncode == 0 and result.stdout.strip():
             return result.stdout.strip()
@@ -560,7 +571,7 @@ class ModalDeploymentClient(BaseDeploymentClient):
             if self.workspace:
                 deploy_cmd.extend(["--env", self.workspace])
 
-            result = subprocess.run(deploy_cmd, capture_output=True, text=True, cwd=tmp_dir.path())
+            result = _run_modal_cli(deploy_cmd, cwd=tmp_dir.path())
 
             # Log deployment output for debugging
             if result.stdout:
@@ -616,7 +627,7 @@ class ModalDeploymentClient(BaseDeploymentClient):
         if self.workspace:
             stop_cmd.extend(["--env", self.workspace])
 
-        result = subprocess.run(stop_cmd, capture_output=True, text=True)
+        result = _run_modal_cli(stop_cmd)
 
         error = (result.stderr or "").lower()
         missing_app = "not found" in error or ("no app with name" in error and "found" in error)
@@ -644,7 +655,7 @@ class ModalDeploymentClient(BaseDeploymentClient):
         if self.workspace:
             list_cmd.extend(["--env", self.workspace])
 
-        result = subprocess.run(list_cmd, capture_output=True, text=True)
+        result = _run_modal_cli(list_cmd)
 
         if result.returncode != 0:
             raise MlflowException(
