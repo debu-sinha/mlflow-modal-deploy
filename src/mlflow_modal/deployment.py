@@ -27,6 +27,7 @@ from mlflow.tracking.artifact_utils import _download_artifact_from_uri
 from mlflow.utils.file_utils import TempDir
 
 from .codegen import ModalAppCodeConfig, generate_modal_app_code
+from .warm_schedule import in_warm_window, validate_warm_schedule
 
 _logger = logging.getLogger(__name__)
 
@@ -252,6 +253,7 @@ def _build_modal_app_codegen_config(
     min_containers = config.get("min_containers", _DEFAULT_MIN_CONTAINERS)
     max_containers = config.get("max_containers")
     proxy_auth = config.get("proxy_auth", False)
+    warm_schedule = config.get("warm_schedule")
 
     return ModalAppCodeConfig(
         app_name=app_name,
@@ -277,6 +279,7 @@ def _build_modal_app_codegen_config(
         max_batch_size=max_batch_size,
         batch_wait_ms=batch_wait_ms,
         proxy_auth=proxy_auth,
+        warm_schedule=warm_schedule,
     )
 
 
@@ -388,6 +391,7 @@ class ModalDeploymentClient(BaseDeploymentClient):
             "pip_extra_index_url": None,
             "modal_secret": None,
             "proxy_auth": False,
+            "warm_schedule": None,
         }
 
     def _validate_gpu_config(self, gpu_config: str | list[str]) -> None:
@@ -441,6 +445,8 @@ class ModalDeploymentClient(BaseDeploymentClient):
             "enable_batching",
             "proxy_auth",
         }
+        # Dict values arrive as JSON strings from the CLI (-C key=value)
+        json_fields = {"warm_schedule"}
 
         for key, value in custom_config.items():
             if key not in config:
@@ -455,13 +461,43 @@ class ModalDeploymentClient(BaseDeploymentClient):
                 config[key] = float(value)
             elif key in bool_fields and not isinstance(value, bool):
                 config[key] = str(value).lower() == "true"
+            elif key in json_fields and isinstance(value, str):
+                try:
+                    config[key] = json.loads(value)
+                except json.JSONDecodeError as e:
+                    raise MlflowException(
+                        f"Config '{key}' must be valid JSON: {e}", error_code=INVALID_PARAMETER_VALUE
+                    ) from None
             else:
                 config[key] = value
 
         if config.get("gpu"):
             self._validate_gpu_config(config["gpu"])
 
+        if config.get("warm_schedule") is not None:
+            try:
+                config["warm_schedule"] = validate_warm_schedule(config["warm_schedule"], config.get("min_containers"))
+            except ValueError as e:
+                raise MlflowException(f"Invalid warm_schedule: {e}", error_code=INVALID_PARAMETER_VALUE) from None
+
         return config
+
+    def _apply_warm_window(self, modal, name: str, config: dict[str, Any]) -> None:
+        """Reapply min_containers when deploying inside the warm window, since a deploy resets the autoscaler."""
+        warm_schedule = config.get("warm_schedule")
+        if not warm_schedule or not in_warm_window(warm_schedule):
+            return
+        cls_name = "BatchedMLflowModel" if config.get("enable_batching") else "MLflowModel"
+        min_containers = config["min_containers"]
+        try:
+            model = modal.Cls.from_name(name, cls_name, environment_name=self.workspace)()
+            model.update_autoscaler(min_containers=min_containers)
+            _logger.info(f"Deployed inside the warm window, set min_containers={min_containers}")
+        except Exception as e:
+            _logger.warning(
+                f"Deployment succeeded but min_containers={min_containers} could not be applied for the current "
+                f"warm window: {e}. It will be applied at the next scheduled window start."
+            )
 
     def create_deployment(
         self,
@@ -490,6 +526,8 @@ class ModalDeploymentClient(BaseDeploymentClient):
                 - concurrent_inputs: Max concurrent inputs per container (default: 1)
                 - min_containers: Minimum containers (default: 0)
                 - max_containers: Maximum containers (default: None)
+                - warm_schedule: Keep min_containers warm only inside a cron window, as a dict with
+                  "start", "end" and optional "timezone" (default: None, min_containers applies always)
                 - proxy_auth: Enable proxy authentication in modal's ENDPOINT URL (default: False)
                 - python_version: Python version (default: auto-detect)
             endpoint: Unused, kept for API compatibility
@@ -594,6 +632,8 @@ class ModalDeploymentClient(BaseDeploymentClient):
 
             model = modal.Cls.from_name(name, "MLflowModel", environment_name=self.workspace)()
             endpoint_url = model.predict.get_web_url()
+
+            self._apply_warm_window(modal, name, deployment_config)
 
             return {
                 "name": name,
@@ -944,6 +984,10 @@ def target_help() -> str:
     - ``max_containers``: Maximum containers to scale to (default: None)
     - ``scaledown_window``: Seconds before idle container scales down (default: 60)
     - ``concurrent_inputs``: Max concurrent inputs per container (default: 1)
+    - ``warm_schedule``: Keep ``min_containers`` warm only inside a cron window and scale to zero
+      outside it, e.g. {"start": "0 17 * * *", "end": "0 0 * * *", "timezone": "America/Sao_Paulo"}.
+      Cron fields accept numbers, '*', ranges, lists and steps (Sunday is 0). From the CLI, pass it
+      as JSON: -C 'warm_schedule={"start": "0 17 * * *", "end": "0 0 * * *"}'
 
     Batching Configuration:
     - ``enable_batching``: Enable dynamic batching (default: False)

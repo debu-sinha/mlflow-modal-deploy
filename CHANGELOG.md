@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `warm_schedule` config option that keeps `min_containers` warm only inside a cron-defined window and scales to zero outside it, reapplying the window right after a deploy ([#36](https://github.com/debu-sinha/mlflow-modal-deploy/issues/36)).
+
 ## [0.8.0] - 2026-09-15
 
 ### Fixed

@@ -103,7 +103,8 @@ mlflow deployments delete -t modal --name my-model
 | `scaledown_window` | int | 60 | Seconds before idle container scales down |
 | `concurrent_inputs` | int | 1 | Max concurrent requests per container |
 | `target_inputs` | int | None | Target concurrency for autoscaler (enables smarter scaling) |
-| `min_containers` | int | 0 | Minimum warm containers |
+| `min_containers` | int | 0 | Minimum warm containers (inside the window when `warm_schedule` is set) |
+| `warm_schedule` | dict | None | Keep `min_containers` warm only inside a cron window, see [Warm Containers on a Schedule](#warm-containers-on-a-schedule) |
 | `max_containers` | int | None | Maximum containers |
 | `buffer_containers` | int | None | Extra idle containers to maintain under load |
 | `enable_batching` | bool | False | Enable dynamic batching |
@@ -203,6 +204,37 @@ client.create_deployment(
     },
 )
 ```
+
+### Warm Containers on a Schedule
+
+Use `warm_schedule` when traffic is predictable: `min_containers` stays warm inside the window and the app scales to zero outside it, so peak hours avoid cold starts without paying for idle containers all day.
+
+```python
+client.create_deployment(
+    name="my-model",
+    model_uri="models:/my-model@champion",
+    config={
+        "min_containers": 1,  # kept warm inside the window
+        "warm_schedule": {
+            "start": "0 17 * * *",  # same syntax as modal.Cron
+            "end": "0 0 * * *",
+            "timezone": "America/Sao_Paulo",  # optional, defaults to UTC
+        },
+    },
+)
+```
+
+From the CLI, pass the schedule as JSON:
+
+```bash
+mlflow deployments create -t modal -m models:/my-model@champion --name my-model \
+  -C min_containers=1 \
+  -C 'warm_schedule={"start": "0 17 * * *", "end": "0 0 * * *", "timezone": "America/Sao_Paulo"}'
+```
+
+The generated app gets two scheduled functions that call `update_autoscaler` at the start and end of the window. A deploy resets the autoscaler, so when you deploy inside the window the plugin applies `min_containers` right away. If that call fails, the deployment still succeeds with a warning and the next window start applies it.
+
+Cron expressions take five fields (minute, hour, day of month, month, day of week) with numbers, `*`, ranges (`9-17`), lists (`1,3`) and steps (`*/15`, `9-17/2`). Sunday is `0`. Month and weekday names, macros like `@daily`, and restricting both day of month and day of week are rejected. Each deployment with a schedule uses two of your workspace's scheduled functions, so check your Modal plan's cron limit.
 
 ### Adding Extra Packages at Deployment Time
 

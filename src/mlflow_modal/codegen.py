@@ -37,6 +37,7 @@ class ModalAppCodeConfig:
     scaledown_window: int | None
     startup_timeout: int | None
     proxy_auth: bool
+    warm_schedule: dict[str, str] | None = None
 
 
 class ModalAppCodeGenerator:
@@ -51,7 +52,12 @@ class ModalAppCodeGenerator:
         parts.append(self._render_header_and_setup())
         parts.append(self._render_predict_methods())
         parts.append(self._render_batch_gateway() if self._config.enable_batching else self._render_streaming_method())
+        parts.append(self._render_warm_schedule_functions())
         return "".join(parts)
+
+    def _model_cls_name(self) -> str:
+        """Name of the class that loads the model and holds the autoscaler settings."""
+        return "BatchedMLflowModel" if self._config.enable_batching else "MLflowModel"
 
     def _render_header_and_setup(self) -> str:
         c = self._config
@@ -83,7 +89,7 @@ image = (
     {secrets_arg}
     volumes={{MODEL_DIR: model_volume}},
 )
-{self._render_concurrent_decorator()}class {"BatchedMLflowModel" if c.enable_batching else "MLflowModel"}:
+{self._render_concurrent_decorator()}class {self._model_cls_name()}:
     @modal.enter()
     def load_model(self):
         import mlflow.pyfunc
@@ -141,7 +147,8 @@ image = (
         """Render the scaling arguments."""
         c = self._config
         scaling_parts = []
-        if c.min_containers is not None and c.min_containers > 0:
+        # With a warm schedule, min_containers only applies inside the window, set by the scheduled functions
+        if c.min_containers is not None and c.min_containers > 0 and not c.warm_schedule:
             scaling_parts.append(f"min_containers={c.min_containers}")
         if c.max_containers is not None:
             scaling_parts.append(f"max_containers={c.max_containers}")
@@ -238,6 +245,26 @@ class MLflowModel:
             yield "data: [DONE]\\n\\n"
 
         return StreamingResponse(generate(), media_type="text/event-stream")
+"""
+
+    def _render_warm_schedule_functions(self) -> str:
+        """Render the scheduled functions that raise and lower min_containers at the window edges."""
+        c = self._config
+        schedule = c.warm_schedule
+        if not schedule:
+            return ""
+        timezone = json.dumps(schedule["timezone"])
+        target = f"modal.Cls.from_name({json.dumps(c.app_name)}, {json.dumps(self._model_cls_name())})()"
+        return f"""
+
+@app.function(schedule=modal.Cron({json.dumps(schedule["start"])}, timezone={timezone}))
+def _warm_schedule_start():
+    {target}.update_autoscaler(min_containers={c.min_containers})
+
+
+@app.function(schedule=modal.Cron({json.dumps(schedule["end"])}, timezone={timezone}))
+def _warm_schedule_end():
+    {target}.update_autoscaler(min_containers=0)
 """
 
     def _render_fastapi_endpoint_decorator(self) -> str:

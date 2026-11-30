@@ -1,6 +1,7 @@
 """Unit tests for the Modal app code generator."""
 
 import ast
+from typing import ClassVar
 
 import pytest
 
@@ -469,3 +470,42 @@ def test_batched_worker_has_no_web_endpoints():
     ]
     assert not any("fastapi_endpoint" in dec for dec in decorators)
     assert any("batched" in dec for dec in decorators)
+
+
+class TestRenderWarmScheduleFunctions:
+    SCHEDULE: ClassVar[dict[str, str]] = {
+        "start": "0 17 * * *",
+        "end": "0 0 * * *",
+        "timezone": "America/Sao_Paulo",
+    }
+
+    def test_without_schedule_renders_nothing(self) -> None:
+        gen = _make_generator(min_containers=2)
+        assert gen._render_warm_schedule_functions() == ""
+        assert "schedule=" not in gen.generate()
+        assert "min_containers=2," in gen._render_scaling_args()
+
+    def test_schedule_omits_static_min_containers(self) -> None:
+        gen = _make_generator(min_containers=2, warm_schedule=self.SCHEDULE)
+        assert "min_containers" not in gen._render_scaling_args()
+
+    @pytest.mark.parametrize(("enable_batching", "cls_name"), [(False, "MLflowModel"), (True, "BatchedMLflowModel")])
+    def test_scheduled_functions_target_model_class(self, enable_batching: bool, cls_name: str) -> None:
+        code = generate_modal_app_code(
+            _make_base_config(min_containers=2, warm_schedule=self.SCHEDULE, enable_batching=enable_batching)
+        )
+        tree = ast.parse(code)
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        assert set(functions) == {"_warm_schedule_start", "_warm_schedule_end"}
+        assert [ast.unparse(dec) for dec in functions["_warm_schedule_start"].decorator_list] == [
+            "app.function(schedule=modal.Cron('0 17 * * *', timezone='America/Sao_Paulo'))"
+        ]
+        assert [ast.unparse(dec) for dec in functions["_warm_schedule_end"].decorator_list] == [
+            "app.function(schedule=modal.Cron('0 0 * * *', timezone='America/Sao_Paulo'))"
+        ]
+        assert ast.unparse(functions["_warm_schedule_start"].body[0]) == (
+            f"modal.Cls.from_name('test-app', '{cls_name}')().update_autoscaler(min_containers=2)"
+        )
+        assert ast.unparse(functions["_warm_schedule_end"].body[0]) == (
+            f"modal.Cls.from_name('test-app', '{cls_name}')().update_autoscaler(min_containers=0)"
+        )
