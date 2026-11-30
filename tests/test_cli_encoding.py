@@ -8,11 +8,11 @@ from mlflow_modal.deployment import _run_modal_cli
 
 def test_captured_cli_preserves_unicode_in_both_streams():
     result = _run_modal_cli(
-        [sys.executable, "-c", "import sys; print('\u2713 deployed'); print('caf\u00e9', file=sys.stderr)"]
+        [sys.executable, "-c", "import sys; print('\u2713 deployed'); print('\u03bb stderr', file=sys.stderr)"]
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == "\u2713 deployed\n"
-    assert result.stderr == "caf\u00e9\n"
+    assert result.stderr == "\u03bb stderr\n"
 
 
 def test_cli_keeps_working_directory_exit_status_and_parent_environment(tmp_path):
