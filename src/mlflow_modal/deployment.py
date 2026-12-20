@@ -149,16 +149,15 @@ def _get_model_python_version(model_path: str) -> str | None:
     return None
 
 
-def _clear_volume(modal, volume_name: str) -> None:
+def _clear_volume(volume) -> None:
     """Clear Modal volume to allow redeployment."""
     try:
-        volume = modal.Volume.from_name(volume_name)
         for entry in volume.listdir("/"):
             with contextlib.suppress(Exception):
                 volume.remove_file(f"/{entry.path}")
-        _logger.info(f"Cleared volume: {volume_name}")
+        _logger.info(f"Cleared volume: {volume.name}")
     except Exception as e:
-        _logger.debug(f"Could not clear volume {volume_name}: {e}")
+        _logger.debug(f"Could not clear volume {volume.name}: {e}")
 
 
 def _get_preferred_deployment_flavor(model_config):
@@ -313,8 +312,8 @@ class ModalDeploymentClient(BaseDeploymentClient):
 
     Args:
         target_uri: A URI that follows one of the following formats:
-            - ``modal``: Uses default Modal workspace from environment
-            - ``modal:/workspace-name``: Uses the specified workspace
+            - ``modal``: Uses the active Modal environment
+            - ``modal:/environment-name``: Uses the specified Modal environment
 
     Example:
         .. code-block:: python
@@ -335,7 +334,7 @@ class ModalDeploymentClient(BaseDeploymentClient):
         self._validate_modal_auth()
 
     def _parse_workspace_from_uri(self, target_uri: str) -> str | None:
-        """Parse workspace name from target URI."""
+        """Parse the Modal environment name from the target URI."""
         parsed = urllib.parse.urlparse(target_uri)
         if parsed.scheme == "modal":
             path = parsed.path.strip("/")
@@ -345,6 +344,12 @@ class ModalDeploymentClient(BaseDeploymentClient):
     def _validate_modal_auth(self):
         """Validate that Modal authentication is configured."""
         _import_modal()
+
+    def _model_volume(self, name: str):
+        """Resolve the model volume in the same environment as the deployed app."""
+        return _import_modal().Volume.from_name(
+            f"{name}-model-volume", environment_name=self.workspace, create_if_missing=True
+        )
 
     def _get_modal_workspace(self) -> str | None:
         """Get the current Modal workspace/username."""
@@ -529,9 +534,6 @@ class ModalDeploymentClient(BaseDeploymentClient):
             with open(app_file, "w") as f:
                 f.write(app_code)
 
-            volume_name = f"{name}-model-volume"
-            _clear_volume(modal, volume_name)
-
             # Verify model files exist before upload
             mlmodel_path = os.path.join(local_model_path, "MLmodel")
             if not os.path.exists(mlmodel_path):
@@ -541,9 +543,10 @@ class ModalDeploymentClient(BaseDeploymentClient):
                     error_code=RESOURCE_DOES_NOT_EXIST,
                 )
 
-            _logger.info(f"Uploading model to Modal volume: {volume_name}")
+            volume = self._model_volume(name)
+            _clear_volume(volume)
+            _logger.info(f"Uploading model to Modal volume: {volume.name}")
             _logger.info(f"Model files: {os.listdir(local_model_path)}")
-            volume = modal.Volume.from_name(volume_name, create_if_missing=True)
 
             # Upload model files using Modal 1.0 batch_upload context manager
             with volume.batch_upload(force=True) as batch:
@@ -917,8 +920,8 @@ def target_help() -> str:
 
     Target URI Format
     -----------------
-    - ``modal``: Use default workspace from Modal authentication
-    - ``modal:/workspace-name``: Use a specific Modal environment/workspace
+    - ``modal``: Use the active Modal environment
+    - ``modal:/environment-name``: Use a specific Modal environment
 
     Authentication
     --------------
