@@ -11,6 +11,17 @@ from mlflow.exceptions import MlflowException
 from mlflow_modal.deployment import ModalDeploymentClient
 
 
+@pytest.mark.parametrize("target,environment", [("modal", None), ("modal:/production", "production")])
+def test_model_volume_uses_deployment_environment(target, environment):
+    client = ModalDeploymentClient(target)
+    volume = client._model_volume("classifier")
+
+    # Compare the SDK's lazy references without hydrating a remote volume.
+    expected = modal.Volume.from_name("classifier-model-volume", environment_name=environment)
+    assert volume.name == "classifier-model-volume"
+    assert repr(volume) == repr(expected)
+
+
 @pytest.fixture
 def modal_stub(monkeypatch):
     stub = SimpleNamespace(

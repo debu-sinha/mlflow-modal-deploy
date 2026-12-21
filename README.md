@@ -174,10 +174,12 @@ for chunk in client.predict_stream(
 - Non-streaming models (sklearn, XGBoost, etc.) return predictions in a single chunk
 - Uses Server-Sent Events (SSE) format for efficient streaming over HTTP
 
-### Deploy to Specific Workspace
+### Deploy to a Specific Modal Environment
+
+Use `modal:/production` to deploy the app and manage its model volume in the
+`production` environment. With `modal`, both use the active Modal environment.
 
 ```python
-# Use workspace-specific URI
 client = get_deploy_client("modal:/production")
 ```
 
@@ -374,7 +376,7 @@ Check the [Modal Dashboard](https://modal.com/apps) for detailed build and runti
 
 - Python 3.10+
 - MLflow 2.10.0+
-- Modal 1.0.0+
+- Modal 1.5.5+
 
 ## Contributing
 
